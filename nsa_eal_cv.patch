@@ -1,0 +1,259 @@
+diff --git a/README.md b/README.md
+index dcdef7c..9ba1ba0 100644
+--- a/README.md
++++ b/README.md
+@@ -35,8 +35,9 @@ python run_experiments.py --data 2012-2013-data-with-predictions-4-final.csv \
+                           --graph prereq_edges.csv --seeds 10
+ ```
+ * Check the column names in `nsa_eal/data.py::load_assistments` (`user_id, skill_id, correct, start_time`).
+-* `prereq_edges.csv` = the expert-built prerequisite graph (columns `prereq,concept`, original `skill_id` values;
+-  see `prereq_edges_example.csv`). ASSISTments does not provide prerequisite relations.
++* `prereq_edges.csv` = a prerequisite graph (columns `prereq,concept`, original `skill_id` values; see
++  `prereq_edges_example.csv`). ASSISTments does not provide prerequisite relations: the graph of the paper is
++  INFERRED from the training learners with `infer_graph.py`; an expert graph can be supplied in the same format.
+ * Output: `results.csv` (per seed) and a printed mean/std table + paired t-test of AUC (C vs A).
+ 
+ ## Map code <-> paper
+@@ -58,8 +59,23 @@ python run_experiments.py --data 2012-2013-data-with-predictions-4-final.csv \
+ * **Rule-based mastery** (Model B and the symbolic side of C): Laplace-smoothed running accuracy per concept.
+ * **Recommendation policy**: among non-mastered concepts (mastery < tau), pick the one closest to 0.5 mastery
+   (zone of proximal development); Model C adds the symbolic score and rule R3. If every candidate is vetoed, it falls
+-  back to the best unfiltered one (so PVR is not zero by construction for B and C).
++  back to the best unfiltered one. PVR = 0 for B and C therefore holds whenever an admissible concept exists; with the
++  inferred graph only 50 of 265 concepts have a prerequisite, so the fallback is expected to be rare. `run_cv.py`
++  reports the fallback rate and the PVR restricted to concepts that have prerequisites (`pvr_prereq_targets`).
+ * **PVR** uses each model's own mastery estimates (as in the paper's definition).
+ * Each learner is truncated to its first 200 interactions; learners are split 70/10/20 by user.
+ * Not included: SHAP baseline, expert evaluation of explanations (the 94.5% / 71.2% figures), latency benchmark,
+   zero-shot generalisation to new concepts, learned alpha/beta.
++
++## Cross-validation, ablations and diagnostics (`run_cv.py`)
++`run_experiments.py` (single split, 10 seeds) produces the numbers of the paper. `run_cv.py` adds k-fold cross-validation
++over learners (graph inferred from the training learners of each fold), ablations (`plain`, `constraint`, `align`, `full`,
++each evaluated with and without the inference filter), PVR against an independent graph, filter diagnostics, 95% CIs and
++paired t-tests across folds.
++```bash
++python run_cv.py --smoke                                                      # synthetic sanity check
++python run_cv.py --data assist2012_slim.csv --folds 5 --seeds 3 --out results_cv
++python run_cv.py --data assist2012_slim.csv --eval-graph test --out results_cv  # PVR vs graph inferred on the test learners
++python run_cv.py --data junyi_slim.csv --graph junyi_prereq.csv                 # expert graph (prereq,concept)
++```
++Model names in the tables are `config|mode`: mode A = neural mastery without filter, mode C = fused mastery + Eq. (2) + filter.
+diff --git a/nsa_eal/evaluate.py b/nsa_eal/evaluate.py
+index e6e87f4..0208cd7 100644
+--- a/nsa_eal/evaluate.py
++++ b/nsa_eal/evaluate.py
+@@ -13,13 +13,18 @@ def _auc(y, p):
+ 
+ 
+ @torch.no_grad()
+-def evaluate(model, loader, kg, cfg, mode, device, recs=True):
++def evaluate(model, loader, kg, cfg, mode, device, recs=True, eval_kg=None):
+     """mode 'A': neural only | 'B': rule-based only | 'C': NSA-EAL (fusion + symbolic filtering).
+-    Returns AUC, cold-start AUC and PVR (%)."""
++    Returns AUC, cold-start AUC and PVR (%), plus diagnostics (all in %):
++      pvr_eval            : violations counted against `eval_kg` (a graph independent of the one used by the filter)
++      fallback_rate       : share of recommendation steps where no admissible concept existed (filter modes only)
++      share_prereq_targets: share of recommendations that target a concept with >= 1 prerequisite
++      pvr_prereq_targets  : PVR restricted to those recommendations (the informative part of the PVR)"""
+     if model is not None:
+         model.eval()
+     ys, ps, ns = [], [], []
+-    viol = nrec = 0
++    viol = nrec = viol_e = fb = n_pt = viol_pt = 0
++    uses_filter = mode in ("B", "C")
+     for sk, co, m in loader:
+         sk, co, m = sk.to(device), co.to(device), m.to(device)
+         B, L = sk.shape
+@@ -54,8 +59,22 @@ def evaluate(model, loader, kg, cfg, mode, device, recs=True):
+             sel = valid & has
+             viol += int(v[sel].sum())
+             nrec += int(sel.sum())
++            if eval_kg is not None:
++                ve = unmet_prereqs(st, eval_kg, cfg.tau).gather(-1, rec.unsqueeze(-1)).squeeze(-1) > 0
++                viol_e += int(ve[sel].sum())
++            if uses_filter:
++                admissible = (unmastered & (unmet == 0)).any(-1)
++                fb += int((sel & ~admissible).sum())
++            has_pre = kg.n_prereq[rec] > 0
++            n_pt += int((sel & has_pre).sum())
++            viol_pt += int((sel & has_pre & v).sum())
+ 
+     y, p, ns = np.concatenate(ys), np.concatenate(ps), np.concatenate(ns)
+     cold = ns <= cfg.cold_n
++    nan = float("nan")
+     return {"auc": _auc(y, p), "cold_auc": _auc(y[cold], p[cold]),
+-            "pvr": 100.0 * viol / nrec if nrec else float("nan")}
++            "pvr": 100.0 * viol / nrec if nrec else nan,
++            "pvr_eval": 100.0 * viol_e / nrec if (nrec and eval_kg is not None) else nan,
++            "fallback_rate": 100.0 * fb / nrec if (nrec and uses_filter) else nan,
++            "share_prereq_targets": 100.0 * n_pt / nrec if nrec else nan,
++            "pvr_prereq_targets": 100.0 * viol_pt / n_pt if n_pt else nan}
+diff --git a/run_cv.py b/run_cv.py
+new file mode 100644
+index 0000000..5b65b89
+--- /dev/null
++++ b/run_cv.py
+@@ -0,0 +1,162 @@
++"""K-fold (over LEARNERS) experiments: ablations, independent-graph PVR and filter diagnostics.
++
++It does NOT replace run_experiments.py (the paper's numbers still come from that script).
++
++    python run_cv.py --data assist2012_slim.csv --folds 5 --seeds 3 --out results_cv
++    python run_cv.py --data assist2012_slim.csv --eval-graph test          # PVR vs a graph inferred on the TEST learners
++    python run_cv.py --data junyi_slim.csv --graph junyi_prereq.csv        # expert graph (columns prereq,concept)
++    python run_cv.py --smoke                                               # tiny run on synthetic data
++
++For every fold: the prerequisite graph is inferred from the fold's TRAINING learners only (unless --graph is given).
++For every (fold, seed, config) the trained network is evaluated twice:
++    mode A = neural mastery, no filter                (Model A style)
++    mode C = fused mastery + Eq.(2) score + filter    (Model C style)
++so the effect of the training terms and the effect of the inference filter are separated.
++Configs: plain (lam=0, gamma=0) | constraint (lam) | align (gamma) | full (lam, gamma).
++The rule-based system (B) is evaluated once per fold.
++"""
++import argparse
++import os
++import time
++
++import numpy as np
++import pandas as pd
++import torch
++from scipy import stats
++
++from infer_graph import infer_graph
++from nsa_eal.config import Cfg
++from nsa_eal.data import load_assistments, make_loader, make_synthetic
++from nsa_eal.evaluate import evaluate
++from nsa_eal.symbolic import KnowledgeGraph
++from nsa_eal.train import train_model
++
++METRICS = ["auc", "cold_auc", "pvr", "pvr_eval", "fallback_rate", "share_prereq_targets", "pvr_prereq_targets"]
++
++
++def edge_set(kg):
++    return set(zip(kg.p_idx.cpu().tolist(), kg.c_idx.cpu().tolist()))
++
++
++def summarize(df, out):
++    per_fold = df.groupby(["config", "mode", "fold"])[METRICS].mean().reset_index()   # average the seeds first
++    per_fold["model"] = per_fold["config"] + "|" + per_fold["mode"]
++    rows = []
++    for name, g in per_fold.groupby("model", sort=False):
++        row = {"model": name}
++        for m in METRICS:
++            x = g[m].dropna().to_numpy()
++            if len(x) == 0:
++                continue
++            ci = stats.t.ppf(0.975, len(x) - 1) * x.std(ddof=1) / np.sqrt(len(x)) if len(x) > 1 else float("nan")
++            row[m] = f"{x.mean():.4f} +- {ci:.4f}" if "auc" in m else f"{x.mean():.2f} +- {ci:.2f}"
++        rows.append(row)
++    tab = pd.DataFrame(rows)
++    print("\n=== mean over folds +- 95% CI (t, df = folds-1) ===\n" + tab.to_string(index=False))
++    tab.to_csv(os.path.join(out, "summary.csv"), index=False)
++
++    ref, tests = "plain|A", []
++    for m in ("auc", "cold_auc", "pvr", "pvr_prereq_targets"):
++        piv = per_fold.pivot(index="fold", columns="model", values=m)
++        if ref not in piv.columns:
++            continue
++        for other in piv.columns:
++            if other == ref:
++                continue
++            d = (piv[other] - piv[ref]).dropna()
++            if len(d) > 1 and d.std() > 0:
++                t, p = stats.ttest_rel(piv.loc[d.index, other], piv.loc[d.index, ref])
++                tests.append(dict(metric=m, model=other, vs=ref, mean_diff=d.mean(), t=t, p=p, n_folds=len(d)))
++    if tests:
++        tt = pd.DataFrame(tests)
++        print("\n=== paired t-tests across folds (model - plain|A) ===\n" + tt.round(5).to_string(index=False))
++        tt.to_csv(os.path.join(out, "paired_tests.csv"), index=False)
++
++
++def main():
++    ap = argparse.ArgumentParser()
++    ap.add_argument("--data"); ap.add_argument("--synthetic", action="store_true")
++    ap.add_argument("--graph", help="expert graph CSV (prereq,concept in original ids); default: infer per fold")
++    ap.add_argument("--eval-graph", help="CSV, or 'test' = graph inferred from the test learners of the fold")
++    ap.add_argument("--folds", type=int, default=5); ap.add_argument("--seeds", type=int, default=3)
++    ap.add_argument("--epochs", type=int, default=30)
++    ap.add_argument("--lam", type=float, default=0.1); ap.add_argument("--gamma", type=float, default=0.05)
++    ap.add_argument("--configs", default="plain,constraint,align,full")
++    ap.add_argument("--n-min", type=int, default=200); ap.add_argument("--n-both", type=int, default=200)
++    ap.add_argument("--batch-size", type=int, default=64)
++    ap.add_argument("--max-learners", type=int, default=0)
++    ap.add_argument("--smoke", action="store_true", help="2 folds, 1 seed, 2 epochs, synthetic data, relaxed thresholds")
++    ap.add_argument("--out", default="results_cv")
++    a = ap.parse_args()
++    if a.smoke:
++        a.synthetic, a.folds, a.seeds, a.epochs, a.n_min, a.n_both = True, 2, 1, 2, 20, 20
++    os.makedirs(a.out, exist_ok=True)
++    cfg = Cfg(epochs=a.epochs, lam=a.lam, gamma=a.gamma, batch_size=a.batch_size)
++    device = "cuda" if torch.cuda.is_available() else "cpu"
++
++    if a.synthetic:
++        seqs, mapping, _ = make_synthetic()
++    else:
++        seqs, mapping = load_assistments(a.data, max_len=cfg.max_len)
++    if a.max_learners:
++        seqs = seqs[:a.max_learners]
++    K, inv = len(mapping), {v: k for k, v in mapping.items()}
++    fixed_kg = KnowledgeGraph.from_csv(a.graph, mapping) if a.graph else None
++    csv_eval_kg = KnowledgeGraph.from_csv(a.eval_graph, mapping).to(device) \
++        if a.eval_graph and a.eval_graph != "test" else None
++    train_cfgs = {"plain": (0.0, 0.0), "constraint": (a.lam, 0.0), "align": (0.0, a.gamma), "full": (a.lam, a.gamma)}
++    train_cfgs = {k: train_cfgs[k] for k in a.configs.split(",")}
++
++    idx = np.random.RandomState(0).permutation(len(seqs))
++    folds = np.array_split(idx, a.folds)
++    pick = lambda ids: [seqs[i] for i in ids]
++    rows, ginfo = [], []
++    for f in range(a.folds):
++        te = folds[f]
++        rest = np.concatenate([folds[j] for j in range(a.folds) if j != f])
++        nv = max(1, len(rest) // 8)
++        va, tr = rest[:nv], rest[nv:]
++        str_, sva, ste = pick(tr), pick(va), pick(te)
++
++        if fixed_kg is not None:
++            kg = fixed_kg
++        else:                                                    # graph from this fold's TRAINING learners only
++            edges = infer_graph(str_, K, n_min=a.n_min, n_both=a.n_both)
++            kg = KnowledgeGraph(K, edges)
++            pd.DataFrame([(inv[p], inv[c]) for p, c in edges], columns=["prereq", "concept"]).to_csv(
++                os.path.join(a.out, f"graph_fold{f}.csv"), index=False)
++        kg.to(device)
++        eval_kg, jac = csv_eval_kg, float("nan")
++        if a.eval_graph == "test":                               # independent sample of learners, same procedure
++            s = len(ste) / len(str_)
++            e2 = infer_graph(ste, K, n_min=max(20, int(a.n_min * s)), n_both=max(20, int(a.n_both * s)))
++            eval_kg = KnowledgeGraph(K, e2).to(device)
++        if eval_kg is not None:
++            A_, B_ = edge_set(kg), edge_set(eval_kg)
++            jac = len(A_ & B_) / max(1, len(A_ | B_))
++        n_pre = int((kg.n_prereq > 0).sum())
++        ginfo.append(dict(fold=f, n_edges=len(kg.c_idx), n_concepts_with_prereq=n_pre, jaccard_with_eval_graph=jac))
++        print(f"\n=== fold {f}: train {len(tr)} / val {len(va)} / test {len(te)} | edges {len(kg.c_idx)} "
++              f"| concepts with prereq {n_pre}/{K} | Jaccard(filter graph, eval graph) {jac:.2f}")
++
++        ltr, lva = make_loader(str_, cfg.batch_size, True), make_loader(sva, cfg.batch_size, False)
++        lte = make_loader(ste, cfg.batch_size, False)
++        rows.append(dict(fold=f, seed=-1, config="rule", mode="B",
++                         **evaluate(None, lte, kg, cfg, "B", device, eval_kg=eval_kg)))
++        for seed in range(a.seeds):
++            for name, (lam, gamma) in train_cfgs.items():
++                t0 = time.time()
++                net = train_model(ltr, lva, kg, cfg, device, seed, lam=lam, gamma=gamma)
++                for mode in ("A", "C"):
++                    r = evaluate(net, lte, kg, cfg, mode, device, eval_kg=eval_kg)
++                    rows.append(dict(fold=f, seed=seed, config=name, mode=mode, **r))
++                print(f"== fold {f} seed {seed} {name:10s} A: auc {rows[-2]['auc']:.4f} pvr {rows[-2]['pvr']:.1f} | "
++                      f"C: auc {rows[-1]['auc']:.4f} cold {rows[-1]['cold_auc']:.4f} pvr {rows[-1]['pvr']:.1f} "
++                      f"fallback {rows[-1]['fallback_rate']:.1f}% ({time.time() - t0:.0f}s)")
++                pd.DataFrame(rows).to_csv(os.path.join(a.out, "raw_results.csv"), index=False)
++    pd.DataFrame(ginfo).to_csv(os.path.join(a.out, "graph_info.csv"), index=False)
++    summarize(pd.DataFrame(rows), a.out)
++
++
++if __name__ == "__main__":
++    main()
