@@ -16,6 +16,7 @@ Configs: plain (lam=0, gamma=0) | constraint (lam) | align (gamma) | full (lam, 
 The rule-based system (B) is evaluated once per fold.
 """
 import argparse
+import dataclasses
 import os
 import time
 
@@ -81,7 +82,12 @@ def main():
     ap.add_argument("--folds", type=int, default=5); ap.add_argument("--seeds", type=int, default=3)
     ap.add_argument("--epochs", type=int, default=30)
     ap.add_argument("--lam", type=float, default=0.1); ap.add_argument("--gamma", type=float, default=0.05)
-    ap.add_argument("--configs", default="plain,constraint,align,full")
+    ap.add_argument("--configs", default="plain,constraint,align,full",
+                    help="any of plain,constraint,align,full,gate,full_gate (gate = learned alpha, A1)")
+    ap.add_argument("--loss-mode", default="order", choices=["order", "threshold"],
+                    help="order: Eq.(1) of the paper | threshold: threshold-aware loss (A2)")
+    ap.add_argument("--n0", type=int, default=20, help="fixed fusion schedule alpha = min(1, n / n0)")
+    ap.add_argument("--n0-sweep", default="", help="comma-separated extra n0 values, evaluated without retraining")
     ap.add_argument("--n-min", type=int, default=200); ap.add_argument("--n-both", type=int, default=200)
     ap.add_argument("--batch-size", type=int, default=64)
     ap.add_argument("--max-learners", type=int, default=0)
@@ -91,7 +97,8 @@ def main():
     if a.smoke:
         a.synthetic, a.folds, a.seeds, a.epochs, a.n_min, a.n_both = True, 2, 1, 2, 20, 20
     os.makedirs(a.out, exist_ok=True)
-    cfg = Cfg(epochs=a.epochs, lam=a.lam, gamma=a.gamma, batch_size=a.batch_size)
+    cfg = Cfg(epochs=a.epochs, lam=a.lam, gamma=a.gamma, batch_size=a.batch_size, n0=a.n0)
+    n0_sweep = [int(x) for x in a.n0_sweep.split(",") if x.strip()]
     device = "cuda" if torch.cuda.is_available() else "cpu"
 
     if a.synthetic:
@@ -104,7 +111,8 @@ def main():
     fixed_kg = KnowledgeGraph.from_csv(a.graph, mapping) if a.graph else None
     csv_eval_kg = KnowledgeGraph.from_csv(a.eval_graph, mapping).to(device) \
         if a.eval_graph and a.eval_graph != "test" else None
-    train_cfgs = {"plain": (0.0, 0.0), "constraint": (a.lam, 0.0), "align": (0.0, a.gamma), "full": (a.lam, a.gamma)}
+    train_cfgs = {"plain": (0.0, 0.0, False), "constraint": (a.lam, 0.0, False), "align": (0.0, a.gamma, False),
+                  "full": (a.lam, a.gamma, False), "gate": (0.0, 0.0, True), "full_gate": (a.lam, a.gamma, True)}
     train_cfgs = {k: train_cfgs[k] for k in a.configs.split(",")}
 
     idx = np.random.RandomState(0).permutation(len(seqs))
@@ -144,15 +152,22 @@ def main():
         rows.append(dict(fold=f, seed=-1, config="rule", mode="B",
                          **evaluate(None, lte, kg, cfg, "B", device, eval_kg=eval_kg)))
         for seed in range(a.seeds):
-            for name, (lam, gamma) in train_cfgs.items():
+            for name, (lam, gamma, learned) in train_cfgs.items():
                 t0 = time.time()
-                net = train_model(ltr, lva, kg, cfg, device, seed, lam=lam, gamma=gamma)
+                net = train_model(ltr, lva, kg, cfg, device, seed, lam=lam, gamma=gamma,
+                                  learned_alpha=learned, loss_mode=a.loss_mode)
                 for mode in ("A", "C"):
                     r = evaluate(net, lte, kg, cfg, mode, device, eval_kg=eval_kg)
                     rows.append(dict(fold=f, seed=seed, config=name, mode=mode, **r))
-                print(f"== fold {f} seed {seed} {name:10s} A: auc {rows[-2]['auc']:.4f} pvr {rows[-2]['pvr']:.1f} | "
-                      f"C: auc {rows[-1]['auc']:.4f} cold {rows[-1]['cold_auc']:.4f} pvr {rows[-1]['pvr']:.1f} "
-                      f"fallback {rows[-1]['fallback_rate']:.1f}% ({time.time() - t0:.0f}s)")
+                if not learned:                      # fixed schedule: other n0 values need no retraining
+                    for v in n0_sweep:
+                        r = evaluate(net, lte, kg, dataclasses.replace(cfg, n0=v), "C", device, eval_kg=eval_kg)
+                        rows.append(dict(fold=f, seed=seed, config=name, mode=f"C(n0={v})", **r))
+                rA = [r for r in rows if r["fold"] == f and r["seed"] == seed and r["config"] == name and r["mode"] == "A"][-1]
+                rC = [r for r in rows if r["fold"] == f and r["seed"] == seed and r["config"] == name and r["mode"] == "C"][-1]
+                print(f"== fold {f} seed {seed} {name:10s} A: auc {rA['auc']:.4f} pvr {rA['pvr']:.1f} | "
+                      f"C: auc {rC['auc']:.4f} cold {rC['cold_auc']:.4f} pvr {rC['pvr']:.1f} "
+                      f"fallback {rC['fallback_rate']:.1f}% ({time.time() - t0:.0f}s)")
                 pd.DataFrame(rows).to_csv(os.path.join(a.out, "raw_results.csv"), index=False)
     pd.DataFrame(ginfo).to_csv(os.path.join(a.out, "graph_info.csv"), index=False)
     summarize(pd.DataFrame(rows), a.out)
