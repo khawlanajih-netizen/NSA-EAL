@@ -33,7 +33,12 @@ def evaluate(model, loader, kg, cfg, mode, device, recs=True, eval_kg=None):
         n = torch.arange(1, L + 1, device=device).float().view(1, L, 1)   # interactions seen so far
         alpha = (n / cfg.n0).clamp(max=1.0)                                 # neural weight, 0 -> 1
         if mode in ("A", "C"):
-            M = torch.sigmoid(model(sk, co, m))
+            if mode == "C" and getattr(model, "gate", None) is not None:      # A1: learned alpha
+                logits, h = model(sk, co, m, return_h=True)
+                alpha = model.alpha(h, n, cfg.n0)
+            else:
+                logits = model(sk, co, m)
+            M = torch.sigmoid(logits)
         if mode in ("B", "C"):
             R = rule_based_mastery(sk, co, m, kg.n)
         state = M if mode == "A" else R if mode == "B" else alpha * M + (1 - alpha) * R

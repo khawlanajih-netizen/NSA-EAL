@@ -85,6 +85,16 @@ def symbolic_loss(M, kg, mask):
     return (viol * w).sum() / (w.sum() * viol.shape[-1]).clamp(min=1.0)
 
 
+def threshold_loss(M, kg, mask, tau):
+    """A2 (threshold-aware): penalise mastery of the child in proportion to how far its prerequisite is BELOW tau:
+    mean over edges of relu(tau - m_p) * m_c.  Unlike symbolic_loss it is active even when m_c <= m_p."""
+    if len(kg.c_idx) == 0:
+        return M.new_zeros(())
+    deficit = F.relu(tau - M[..., kg.p_idx])                    # [B, T, E]
+    w = mask.unsqueeze(-1).float()
+    return (deficit * M[..., kg.c_idx] * w).sum() / (w.sum() * deficit.shape[-1]).clamp(min=1.0)
+
+
 # ---------------------------------------------------------------- recommendation + rules
 def zpd(state):
     """Neural/statistical desirability: highest when mastery is near 0.5 (zone of proximal development)."""

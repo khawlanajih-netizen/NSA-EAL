@@ -1,3 +1,5 @@
+import math
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -7,7 +9,7 @@ class TransformerKT(nn.Module):
     """Causal Transformer knowledge-tracing module.
     forward() returns logits [B, L, K]: mastery logits for every concept AFTER each interaction."""
 
-    def __init__(self, n_skills, d_model=128, n_heads=4, n_layers=2, dropout=0.1, max_len=512):
+    def __init__(self, n_skills, d_model=128, n_heads=4, n_layers=2, dropout=0.1, max_len=512, learned_alpha=False):
         super().__init__()
         self.skill_emb = nn.Embedding(n_skills, d_model)     # concept embeddings (used for alignment)
         self.resp_emb = nn.Embedding(2, d_model)
@@ -16,14 +18,28 @@ class TransformerKT(nn.Module):
         self.enc = nn.TransformerEncoder(layer, n_layers, enable_nested_tensor=False)
         self.norm = nn.LayerNorm(d_model)
         self.head = nn.Linear(d_model, n_skills)
+        # A1: learned fusion weight alpha_t in (0, 1) = sigmoid(MLP([h_t, log(n_t)])). It only sees DETACHED inputs and
+        # is trained on the fused prediction, so the neural module itself is trained exactly as without it.
+        self.gate = (nn.Sequential(nn.Linear(d_model + 1, 32), nn.ReLU(), nn.Linear(32, 1))
+                     if learned_alpha else None)
 
-    def forward(self, skills, correct, mask):
+    def forward(self, skills, correct, mask, return_h=False):
         B, L = skills.shape
         pos = torch.arange(L, device=skills.device)
         x = self.skill_emb(skills) + self.resp_emb(correct) + self.pos_emb(pos)
         causal = torch.triu(torch.ones(L, L, dtype=torch.bool, device=skills.device), 1)
         h = self.enc(x, mask=causal, src_key_padding_mask=~mask)
-        return self.head(self.norm(h))
+        h = self.norm(h)
+        logits = self.head(h)
+        return (logits, h) if return_h else logits
+
+    def alpha(self, h, n, n0):
+        """Weight of the neural estimate in m = alpha * M + (1 - alpha) * R.  n: [1, L, 1] interactions seen so far.
+        Fixed schedule min(1, n / n0) unless the model was built with learned_alpha=True."""
+        if self.gate is None:
+            return (n / n0).clamp(max=1.0)
+        prog = torch.log(n.expand(h.shape[0], -1, -1)) / math.log(float(self.pos_emb.num_embeddings))
+        return torch.sigmoid(self.gate(torch.cat([h.detach(), prog], -1)))
 
 
 class Aligner(nn.Module):
