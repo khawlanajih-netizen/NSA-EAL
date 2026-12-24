@@ -11,6 +11,7 @@ class TransformerKT(nn.Module):
 
     def __init__(self, n_skills, d_model=128, n_heads=4, n_layers=2, dropout=0.1, max_len=512, learned_alpha=False):
         super().__init__()
+        self.max_len = max_len
         self.skill_emb = nn.Embedding(n_skills, d_model)     # concept embeddings (used for alignment)
         self.resp_emb = nn.Embedding(2, d_model)
         self.pos_emb = nn.Embedding(max_len, d_model)
@@ -38,8 +39,33 @@ class TransformerKT(nn.Module):
         Fixed schedule min(1, n / n0) unless the model was built with learned_alpha=True."""
         if self.gate is None:
             return (n / n0).clamp(max=1.0)
-        prog = torch.log(n.expand(h.shape[0], -1, -1)) / math.log(float(self.pos_emb.num_embeddings))
+        prog = torch.log(n.expand(h.shape[0], -1, -1)) / math.log(float(self.max_len))
         return torch.sigmoid(self.gate(torch.cat([h.detach(), prog], -1)))
+
+
+class LSTMKT(nn.Module):
+    """LSTM backbone with the SAME interface as TransformerKT (so the symbolic filter, the learned alpha, the alignment
+    and the losses work unchanged): same input embedding (concept + response), unidirectional LSTM encoder."""
+
+    def __init__(self, n_skills, d_model=128, n_layers=2, dropout=0.1, max_len=512, learned_alpha=False):
+        super().__init__()
+        self.max_len = max_len
+        self.skill_emb = nn.Embedding(n_skills, d_model)
+        self.resp_emb = nn.Embedding(2, d_model)
+        self.rnn = nn.LSTM(d_model, d_model, num_layers=n_layers, batch_first=True,
+                           dropout=dropout if n_layers > 1 else 0.0)
+        self.norm = nn.LayerNorm(d_model)
+        self.head = nn.Linear(d_model, n_skills)
+        self.gate = (nn.Sequential(nn.Linear(d_model + 1, 32), nn.ReLU(), nn.Linear(32, 1))
+                     if learned_alpha else None)
+
+    def forward(self, skills, correct, mask, return_h=False):
+        h, _ = self.rnn(self.skill_emb(skills) + self.resp_emb(correct))   # padding is at the end: never seen by valid steps
+        h = self.norm(h)
+        logits = self.head(h)
+        return (logits, h) if return_h else logits
+
+    alpha = TransformerKT.alpha
 
 
 class Aligner(nn.Module):
