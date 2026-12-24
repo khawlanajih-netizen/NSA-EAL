@@ -40,7 +40,7 @@ def edge_set(kg):
     return set(zip(kg.p_idx.cpu().tolist(), kg.c_idx.cpu().tolist()))
 
 
-def summarize(df, out):
+def summarize(df, out, ref="plain|A"):
     per_fold = df.groupby(["config", "mode", "fold"])[METRICS].mean().reset_index()   # average the seeds first
     per_fold["model"] = per_fold["config"] + "|" + per_fold["mode"]
     rows = []
@@ -57,7 +57,7 @@ def summarize(df, out):
     print("\n=== mean over folds +- 95% CI (t, df = folds-1) ===\n" + tab.to_string(index=False))
     tab.to_csv(os.path.join(out, "summary.csv"), index=False)
 
-    ref, tests = "plain|A", []
+    tests = []
     for m in ("auc", "cold_auc", "pvr", "pvr_prereq_targets"):
         piv = per_fold.pivot(index="fold", columns="model", values=m)
         if ref not in piv.columns:
@@ -92,6 +92,8 @@ def main():
     ap.add_argument("--n-min", type=int, default=200); ap.add_argument("--n-both", type=int, default=200)
     ap.add_argument("--batch-size", type=int, default=64)
     ap.add_argument("--max-learners", type=int, default=0)
+    ap.add_argument("--backbone", default="transformer", choices=["transformer", "lstm"],
+                    help="neural module of NSA-EAL; with lstm the config names get the suffix _lstm")
     ap.add_argument("--baselines", default="", help="comma-separated in-pipeline baselines: dkt_lstm,sakt")
     ap.add_argument("--resume", action="store_true", help="reuse raw_results.csv of --out and skip the trainings already done")
     ap.add_argument("--smoke", action="store_true", help="2 folds, 1 seed, 2 epochs, synthetic data, relaxed thresholds")
@@ -101,6 +103,7 @@ def main():
         a.synthetic, a.folds, a.seeds, a.epochs, a.n_min, a.n_both = True, 2, 1, 2, 20, 20
     os.makedirs(a.out, exist_ok=True)
     cfg = Cfg(epochs=a.epochs, lam=a.lam, gamma=a.gamma, batch_size=a.batch_size, n0=a.n0)
+    sfx = "" if a.backbone == "transformer" else "_lstm"
     baselines = [x for x in a.baselines.split(",") if x.strip()]
     n0_sweep = [int(x) for x in a.n0_sweep.split(",") if x.strip()]
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -129,7 +132,7 @@ def main():
         print(f"[resume] {len(rows)} rows loaded from {raw_path}; {len(done)} (fold, seed, config) units already done")
     ginfo = []
     for f in range(a.folds):
-        if all((f, s, n) in done for s in range(a.seeds) for n in list(train_cfgs) + baselines) and (f, -1, "rule") in done:
+        if all((f, s, n) in done for s in range(a.seeds) for n in [k + sfx for k in train_cfgs] + baselines) and (f, -1, "rule") in done:
             print(f"[resume] fold {f} already complete, skipped")
             continue
         te = folds[f]
@@ -165,12 +168,13 @@ def main():
             rows.append(dict(fold=f, seed=-1, config="rule", mode="B",
                              **evaluate(None, lte, kg, cfg, "B", device, eval_kg=eval_kg)))
         for seed in range(a.seeds):
-            for name, (lam, gamma, learned) in train_cfgs.items():
+            for key, (lam, gamma, learned) in train_cfgs.items():
+                name = key + sfx
                 if (f, seed, name) in done:
                     continue
                 t0 = time.time()
                 net = train_model(ltr, lva, kg, cfg, device, seed, lam=lam, gamma=gamma,
-                                  learned_alpha=learned, loss_mode=a.loss_mode)
+                                  learned_alpha=learned, loss_mode=a.loss_mode, backbone=a.backbone)
                 for mode in ("A", "C"):
                     r = evaluate(net, lte, kg, cfg, mode, device, eval_kg=eval_kg)
                     rows.append(dict(fold=f, seed=seed, config=name, mode=mode, **r))
@@ -194,7 +198,7 @@ def main():
                 print(f"== fold {f} seed {seed} {bname:10s} auc {r['auc']:.4f} cold {r['cold_auc']:.4f} ({time.time() - t0:.0f}s)")
                 pd.DataFrame(rows).to_csv(os.path.join(a.out, "raw_results.csv"), index=False)
     pd.DataFrame(ginfo).to_csv(os.path.join(a.out, "graph_info.csv"), index=False)
-    summarize(pd.DataFrame(rows), a.out)
+    summarize(pd.DataFrame(rows), a.out, ref=f"plain{sfx}|A")
 
 
 if __name__ == "__main__":
