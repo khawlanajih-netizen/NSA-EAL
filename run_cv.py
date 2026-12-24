@@ -26,6 +26,7 @@ import torch
 from scipy import stats
 
 from infer_graph import infer_graph
+from nsa_eal.baselines import evaluate_baseline, train_baseline
 from nsa_eal.config import Cfg
 from nsa_eal.data import load_assistments, make_loader, make_synthetic
 from nsa_eal.evaluate import evaluate
@@ -91,6 +92,8 @@ def main():
     ap.add_argument("--n-min", type=int, default=200); ap.add_argument("--n-both", type=int, default=200)
     ap.add_argument("--batch-size", type=int, default=64)
     ap.add_argument("--max-learners", type=int, default=0)
+    ap.add_argument("--baselines", default="", help="comma-separated in-pipeline baselines: dkt_lstm,sakt")
+    ap.add_argument("--resume", action="store_true", help="reuse raw_results.csv of --out and skip the trainings already done")
     ap.add_argument("--smoke", action="store_true", help="2 folds, 1 seed, 2 epochs, synthetic data, relaxed thresholds")
     ap.add_argument("--out", default="results_cv")
     a = ap.parse_args()
@@ -98,6 +101,7 @@ def main():
         a.synthetic, a.folds, a.seeds, a.epochs, a.n_min, a.n_both = True, 2, 1, 2, 20, 20
     os.makedirs(a.out, exist_ok=True)
     cfg = Cfg(epochs=a.epochs, lam=a.lam, gamma=a.gamma, batch_size=a.batch_size, n0=a.n0)
+    baselines = [x for x in a.baselines.split(",") if x.strip()]
     n0_sweep = [int(x) for x in a.n0_sweep.split(",") if x.strip()]
     device = "cuda" if torch.cuda.is_available() else "cpu"
 
@@ -118,8 +122,16 @@ def main():
     idx = np.random.RandomState(0).permutation(len(seqs))
     folds = np.array_split(idx, a.folds)
     pick = lambda ids: [seqs[i] for i in ids]
-    rows, ginfo = [], []
+    raw_path = os.path.join(a.out, "raw_results.csv")
+    rows = pd.read_csv(raw_path).to_dict("records") if (a.resume and os.path.exists(raw_path)) else []
+    done = {(int(r["fold"]), int(r["seed"]), r["config"]) for r in rows if r["mode"] in ("A", "B")}
+    if rows:
+        print(f"[resume] {len(rows)} rows loaded from {raw_path}; {len(done)} (fold, seed, config) units already done")
+    ginfo = []
     for f in range(a.folds):
+        if all((f, s, n) in done for s in range(a.seeds) for n in list(train_cfgs) + baselines) and (f, -1, "rule") in done:
+            print(f"[resume] fold {f} already complete, skipped")
+            continue
         te = folds[f]
         rest = np.concatenate([folds[j] for j in range(a.folds) if j != f])
         nv = max(1, len(rest) // 8)
@@ -149,10 +161,13 @@ def main():
 
         ltr, lva = make_loader(str_, cfg.batch_size, True), make_loader(sva, cfg.batch_size, False)
         lte = make_loader(ste, cfg.batch_size, False)
-        rows.append(dict(fold=f, seed=-1, config="rule", mode="B",
-                         **evaluate(None, lte, kg, cfg, "B", device, eval_kg=eval_kg)))
+        if (f, -1, "rule") not in done:
+            rows.append(dict(fold=f, seed=-1, config="rule", mode="B",
+                             **evaluate(None, lte, kg, cfg, "B", device, eval_kg=eval_kg)))
         for seed in range(a.seeds):
             for name, (lam, gamma, learned) in train_cfgs.items():
+                if (f, seed, name) in done:
+                    continue
                 t0 = time.time()
                 net = train_model(ltr, lva, kg, cfg, device, seed, lam=lam, gamma=gamma,
                                   learned_alpha=learned, loss_mode=a.loss_mode)
@@ -168,6 +183,15 @@ def main():
                 print(f"== fold {f} seed {seed} {name:10s} A: auc {rA['auc']:.4f} pvr {rA['pvr']:.1f} | "
                       f"C: auc {rC['auc']:.4f} cold {rC['cold_auc']:.4f} pvr {rC['pvr']:.1f} "
                       f"fallback {rC['fallback_rate']:.1f}% ({time.time() - t0:.0f}s)")
+                pd.DataFrame(rows).to_csv(os.path.join(a.out, "raw_results.csv"), index=False)
+            for bname in baselines:                  # in-pipeline baselines: same folds, same AUC / cold-start AUC
+                if (f, seed, bname) in done:
+                    continue
+                t0 = time.time()
+                bm = train_baseline(bname, ltr, lva, K, cfg, device, seed)
+                r = {**dict.fromkeys(METRICS, float("nan")), **evaluate_baseline(bm, lte, cfg, device)}
+                rows.append(dict(fold=f, seed=seed, config=bname, mode="A", **r))
+                print(f"== fold {f} seed {seed} {bname:10s} auc {r['auc']:.4f} cold {r['cold_auc']:.4f} ({time.time() - t0:.0f}s)")
                 pd.DataFrame(rows).to_csv(os.path.join(a.out, "raw_results.csv"), index=False)
     pd.DataFrame(ginfo).to_csv(os.path.join(a.out, "graph_info.csv"), index=False)
     summarize(pd.DataFrame(rows), a.out)
