@@ -4,17 +4,20 @@ import torch
 import torch.nn.functional as F
 
 from .evaluate import evaluate
-from .model import Aligner, TransformerKT, kt_loss
+from .model import Aligner, LSTMKT, TransformerKT, kt_loss
 from .symbolic import rule_based_mastery, symbolic_loss, threshold_loss
 
 
-def train_model(train_loader, val_loader, kg, cfg, device, seed, lam, gamma, learned_alpha=False, loss_mode="order"):
+def train_model(train_loader, val_loader, kg, cfg, device, seed, lam, gamma, learned_alpha=False, loss_mode="order", backbone="transformer"):
     """lam = gamma = 0 gives the purely neural DKT-Transformer (Model A);
     lam, gamma > 0 gives the NSA-EAL network (constraint-based learning + embedding alignment).
     learned_alpha=True adds the learned fusion weight (A1); loss_mode='threshold' uses the threshold-aware loss (A2)."""
     torch.manual_seed(seed)
-    model = TransformerKT(kg.n, cfg.d_model, cfg.n_heads, cfg.n_layers, cfg.dropout,
-                          learned_alpha=learned_alpha).to(device)
+    if backbone == "lstm":
+        model = LSTMKT(kg.n, cfg.d_model, cfg.n_layers, cfg.dropout, learned_alpha=learned_alpha).to(device)
+    else:
+        model = TransformerKT(kg.n, cfg.d_model, cfg.n_heads, cfg.n_layers, cfg.dropout,
+                              learned_alpha=learned_alpha).to(device)
     aligner = Aligner(kg.n, cfg.d_model).to(device)
     opt = torch.optim.Adam(list(model.parameters()) + list(aligner.parameters()), lr=cfg.lr)
     best, best_state, bad = -1.0, None, 0
